@@ -183,8 +183,8 @@ pub(crate) struct FumaroleSM {
     bank_commitment_progression: HashMap<FumeBankId, SlotCommitmentProgression>,
     /// As we download and process slot status, we keep track of the progression of each bank here.
     downloaded_banks: BTreeSet<FumeBankId>,
-    /// Banks we saw a dead slot status for. Those are never downloaded, but still tracked for commitment dedup.
-    dead_banks: BTreeSet<FumeBankId>,
+    /// Dedup history for banks with only dead or below-filter statuses.
+    status_only_banks: BTreeSet<FumeBankId>,
     /// Inflight bank download
     inflight_bank_shard_download: HashMap<FumeBankId, SlotDownloadProgress>,
     /// Slot status blocked by a bank download (inflight or in queue)
@@ -223,7 +223,7 @@ impl FumaroleSM {
             last_committed_offset,
             bank_commitment_progression: Default::default(),
             downloaded_banks: Default::default(),
-            dead_banks: Default::default(),
+            status_only_banks: Default::default(),
             inflight_bank_shard_download: Default::default(),
             blocked_slot_status_update: Default::default(),
             slot_status_update_queue: Default::default(),
@@ -265,13 +265,11 @@ impl FumaroleSM {
             self.inflight_bank_shard_download.remove(&bank_id);
             self.blocked_slot_status_update.remove(&bank_id);
         }
-        while self.dead_banks.len() > self.slot_memory_retention {
-            let Some(bank_id) = self.dead_banks.pop_first() else {
+        while self.status_only_banks.len() > self.slot_memory_retention {
+            let Some(bank_id) = self.status_only_banks.pop_first() else {
                 break;
             };
-            if !self.downloaded_banks.contains(&bank_id) {
-                self.bank_commitment_progression.remove(&bank_id);
-            }
+            self.bank_commitment_progression.remove(&bank_id);
         }
     }
 
@@ -362,34 +360,27 @@ impl FumaroleSM {
     pub fn pop_next_slot_status(&mut self) -> Option<FumeSlotStatus> {
         loop {
             let slot_status = self.slot_status_update_queue.pop_front()?;
-            match self
-                .bank_commitment_progression
-                .get_mut(&slot_status.bank_id)
+            let bank_id = &slot_status.bank_id;
+            if !self.downloaded_banks.contains(bank_id)
+                && !self.inflight_bank_shard_download.contains_key(bank_id)
             {
-                Some(commitment_history) => {
-                    if commitment_history
-                        .processed_commitment_levels
-                        .insert(slot_status.commitment_level)
-                    {
-                        return Some(slot_status);
-                    } else {
-                        tracing::debug!(
-                            "Deduped slot status for slot {} (blockhash {:?}), commitment level {:?}, fuamrole offset {:?}",
-                            slot_status.bank_id.slot,
-                            slot_status.bank_id.blockhash,
-                            slot_status.commitment_level,
-                            slot_status.offset
-                        );
-                        self.mark_event_as_processed(slot_status.session_sequence);
-                        // We already processed this commitment level
-                        continue;
-                    }
-                }
-                _ => {
-                    // This bank has not been downloaded yet, but still has a status to process
-                    unreachable!("slot status should not be available here");
-                }
+                self.status_only_banks.insert(bank_id.clone());
             }
+            let progression = self.make_sure_bank_commitment_progression_exists(bank_id);
+            if progression
+                .processed_commitment_levels
+                .insert(slot_status.commitment_level)
+            {
+                return Some(slot_status);
+            }
+            tracing::debug!(
+                "Deduped slot status for slot {} (blockhash {:?}), commitment level {:?}, fumarole offset {:?}",
+                bank_id.slot,
+                bank_id.blockhash,
+                slot_status.commitment_level,
+                slot_status.offset
+            );
+            self.mark_event_as_processed(slot_status.session_sequence);
         }
     }
 
@@ -440,17 +431,7 @@ impl FumaroleSM {
                 dead_error,
             };
 
-            if is_dead {
-                // Dead slots have no block to download: release the status right away.
-                // If the bank is currently downloading, the status is still released right away.
-                self.make_sure_bank_commitment_progression_exists(&bank_id);
-                self.dead_banks.insert(bank_id);
-                self.slot_status_update_queue.push_back(fume_status);
-                continue;
-            }
-
-            if event_cl < min_commitment {
-                self.make_sure_bank_commitment_progression_exists(&bank_id);
+            if is_dead || event_cl < min_commitment {
                 self.slot_status_update_queue.push_back(fume_status);
                 continue;
             }
@@ -484,6 +465,7 @@ impl FumaroleSM {
                     self.inflight_bank_shard_download.entry(bank_id.clone())
                 {
                     // This bank has not been schedule for download yet
+                    self.status_only_banks.remove(&bank_id);
                     let download_request = FumeDownloadRequest {
                         bank_id,
                         blockchain_id,
@@ -963,6 +945,64 @@ mod tests {
         let statuses = drain_statuses(&mut sm);
         assert_eq!(statuses.len(), 2);
         assert_eq!(sm.committable_offset, 3);
+    }
+
+    #[test]
+    fn gc_bounds_filtered_banks_and_preserves_pending_offsets() {
+        let mut sm = FumaroleSM::new(0, 1);
+        let filter = Some(CommitmentLevel::Confirmed);
+        sm.queue_blockchain_event([
+            bank_event(10, 5, "A", CommitmentLevel::Processed),
+            bank_event(13, 5, "B", CommitmentLevel::Processed),
+        ]);
+        assert!(sm.pop_slot_to_download(filter).is_none());
+        let first = sm.pop_next_slot_status().unwrap();
+        let second = sm.pop_next_slot_status().unwrap();
+        sm.mark_event_as_processed(second.session_sequence);
+        sm.gc();
+        assert_eq!(sm.bank_commitment_progression.len(), 1);
+        assert_eq!(sm.committable_offset, 0);
+        sm.mark_event_as_processed(first.session_sequence);
+        assert_eq!(sm.committable_offset, 13);
+
+        sm.queue_blockchain_event([
+            bank_event(18, 5, "A", CommitmentLevel::Processed),
+            bank_event(21, 5, "B", CommitmentLevel::Processed),
+        ]);
+        assert!(sm.pop_slot_to_download(filter).is_none());
+        sm.gc();
+        let statuses = drain_statuses(&mut sm);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].bank_id, first.bank_id);
+        assert_eq!(sm.committable_offset, 21);
+    }
+
+    #[test]
+    fn gc_preserves_filtered_history_during_promotion() {
+        let mut sm = FumaroleSM::new(0, 1);
+        let filter = Some(CommitmentLevel::Confirmed);
+        sm.queue_blockchain_event([bank_event(1, 5, "A", CommitmentLevel::Processed)]);
+        assert!(sm.pop_slot_to_download(filter).is_none());
+        assert_eq!(drain_statuses(&mut sm).len(), 1);
+
+        sm.queue_blockchain_event([
+            bank_event(2, 5, "A", CommitmentLevel::Confirmed),
+            bank_event(3, 6, "B", CommitmentLevel::Processed),
+            bank_event(4, 7, "C", CommitmentLevel::Processed),
+        ]);
+        let promoted = sm.pop_slot_to_download(filter).unwrap();
+        assert!(sm.pop_slot_to_download(filter).is_none());
+        assert_eq!(drain_statuses(&mut sm).len(), 2);
+        sm.gc();
+        assert_eq!(sm.committable_offset, 1);
+
+        sm.make_bank_download_progress(&promoted.bank_id, Some(0));
+        sm.gc();
+        sm.queue_blockchain_event([bank_event(5, 5, "A", CommitmentLevel::Processed)]);
+        let statuses = drain_statuses(&mut sm);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].commitment_level, CommitmentLevel::Confirmed);
+        assert_eq!(sm.committable_offset, 5);
     }
 
     #[test]
