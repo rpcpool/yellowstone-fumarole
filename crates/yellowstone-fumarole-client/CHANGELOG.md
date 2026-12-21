@@ -14,6 +14,8 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ### Fixes
 
+- `SlotSequentialStream` keeps slot status and block metadata updates from a buffered bank behind that bank's data. Before, those updates could pass through while another bank was active, so a consumer could see a buffered bank's `BlockMeta` or `Slot` update before its data.
+
 ## [0.9.1]
 
 ### Fixes
