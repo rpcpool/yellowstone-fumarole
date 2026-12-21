@@ -234,6 +234,7 @@ impl<T> RopeDeque<T> {
 struct BufferedSlotState {
     updates: VecDeque<geyser::SubscribeUpdate>,
     ended: bool,
+    after_end: VecDeque<geyser::SubscribeUpdate>,
 }
 
 #[derive(Default)]
@@ -251,10 +252,17 @@ fn slot_ended_event((slot, blockhash): BankKey) -> FumaroleEvent {
 impl SlotSequentialStreamState {
     fn buffer_data(&mut self, bank: BankKey, update: geyser::SubscribeUpdate) {
         let state = self.buffered_bank.entry(bank.clone()).or_default();
-        if state.updates.is_empty() && !self.buffered_bank_order.contains(&bank) {
+        if state.updates.is_empty()
+            && state.after_end.is_empty()
+            && !self.buffered_bank_order.contains(&bank)
+        {
             self.buffered_bank_order.push_back(bank);
         }
-        state.updates.push_back(update);
+        if state.ended {
+            state.after_end.push_back(update);
+        } else {
+            state.updates.push_back(update);
+        }
     }
 
     fn mark_buffered_bank_ended(&mut self, bank: BankKey) {
@@ -274,13 +282,6 @@ impl SlotSequentialStreamState {
                 continue;
             };
 
-            if buffered.updates.is_empty() {
-                if buffered.ended {
-                    self.poll_ready.push_back(slot_ended_event(bank));
-                }
-                continue;
-            }
-
             let (slot, blockhash) = &bank;
             let mut emitted = VecDeque::new();
             for update in buffered.updates {
@@ -290,12 +291,22 @@ impl SlotSequentialStreamState {
                     update,
                 });
             }
-
             let ended = buffered.ended;
-            self.poll_ready.extend_vecdeque(emitted);
             if ended {
-                self.poll_ready.push_back(slot_ended_event(bank));
-            } else {
+                emitted.push_back(slot_ended_event(bank.clone()));
+            }
+            for update in buffered.after_end {
+                emitted.push_back(FumaroleEvent::Data {
+                    slot: *slot,
+                    blockhash: blockhash.clone(),
+                    update,
+                });
+            }
+
+            if !emitted.is_empty() {
+                self.poll_ready.extend_vecdeque(emitted);
+            }
+            if !ended {
                 self.current_bank = Some(bank);
             }
         }
@@ -307,13 +318,15 @@ impl SlotSequentialStreamState {
             blockhash,
             update,
         };
-        // Slot status and block metadata updates are guaranteed to be emitted after all data updates from the bank,
-        // so we can let them pass through immediately regardless of the currently active bank.
-        if matches!(
+        // Slot status and block metadata updates are emitted after the bank's
+        // data, so pass them through unless their bank is buffered behind the
+        // active bank. In that case they must stay with the buffered data.
+        let is_bank_metadata = matches!(
             update.update_oneof.as_ref(),
             Some(geyser::subscribe_update::UpdateOneof::Slot(_))
                 | Some(geyser::subscribe_update::UpdateOneof::BlockMeta(_))
-        ) {
+        );
+        if is_bank_metadata && !self.buffered_bank.contains_key(&bank) {
             self.poll_ready.push_back(emit(bank, update));
             return;
         }
@@ -412,9 +425,9 @@ impl SlotSequentialStream {
 /// ends. Data from other slots is buffered until the active slot emits
 /// [`FumaroleEvent::SlotEnded`].
 ///
-/// `Slot` status and `BlockMeta` updates are intentionally passed through
-/// immediately, because runtime semantics guarantee they are emitted after block
-/// payload data for the slot.
+/// `Slot` status and `BlockMeta` updates pass through immediately when their
+/// bank is not buffered. If their bank is waiting behind the active bank, they
+/// stay with that bank's buffered data and end event.
 ///
 /// # Generic Parameter
 ///
@@ -1053,6 +1066,72 @@ mod tests {
         }
 
         assert_eq!(got, vec!["d2", "d99", "d100", "e2", "d1", "e1"]);
+    }
+
+    #[tokio::test]
+    async fn slot_sequential_keeps_buffered_bank_metadata_with_its_data() {
+        let (tx, rx) = mpsc::channel(16);
+        tx.send(Ok(FumaroleRuntimeEvent::Data(FumaroleRuntimeDataEvent {
+            bank_id: FumeBankId::new(2, None),
+            update: mk_entry_update(2, 1),
+        })))
+        .await
+        .expect("send active slot data");
+        tx.send(Ok(FumaroleRuntimeEvent::Data(FumaroleRuntimeDataEvent {
+            bank_id: FumeBankId::new(1, None),
+            update: mk_entry_update(1, 1),
+        })))
+        .await
+        .expect("send buffered slot data");
+        tx.send(Ok(FumaroleRuntimeEvent::Data(FumaroleRuntimeDataEvent {
+            bank_id: FumeBankId::new(1, None),
+            update: SubscribeUpdate {
+                filters: vec![],
+                created_at: None,
+                update_oneof: Some(UpdateOneof::BlockMeta(Default::default())),
+            },
+        })))
+        .await
+        .expect("send buffered slot block meta");
+        tx.send(Ok(FumaroleRuntimeEvent::SlotEnded(FumeBankId::new(
+            1, None,
+        ))))
+        .await
+        .expect("send buffered slot end");
+        tx.send(Ok(FumaroleRuntimeEvent::Data(FumaroleRuntimeDataEvent {
+            bank_id: FumeBankId::new(1, None),
+            update: mk_slot_update(1),
+        })))
+        .await
+        .expect("send buffered slot status");
+        tx.send(Ok(FumaroleRuntimeEvent::SlotEnded(FumeBankId::new(
+            2, None,
+        ))))
+        .await
+        .expect("send active slot end");
+        drop(tx);
+
+        let stream = FumaroleStream::new(Default::default(), rx, true).slot_sequential();
+        pin_mut!(stream);
+
+        let mut got = Vec::new();
+        while let Some(item) = stream.next().await {
+            let event = item.expect("stream should yield ok");
+            got.push(match event {
+                FumaroleEvent::Data { slot, update, .. } => match update.update_oneof {
+                    Some(UpdateOneof::Entry(_)) => format!("data{slot}"),
+                    Some(UpdateOneof::BlockMeta(_)) => format!("meta{slot}"),
+                    Some(UpdateOneof::Slot(_)) => format!("status{slot}"),
+                    _ => format!("other{slot}"),
+                },
+                FumaroleEvent::SlotEnded { slot, .. } => format!("end{slot}"),
+            });
+        }
+
+        assert_eq!(
+            got,
+            vec!["data2", "end2", "data1", "meta1", "end1", "status1"]
+        );
     }
 
     #[tokio::test]
