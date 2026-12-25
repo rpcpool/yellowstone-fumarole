@@ -14,6 +14,11 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ### Fixes
 
+- A subscription no longer ends without an error when it loses the server:
+  - a control plane rejoin that gets no init message (the stream closes, fails or starts with another message) counts as a failed attempt and is retried, instead of panicking;
+  - a control plane stream that the server closes without an error is rejoined;
+  - a data plane error that stops the downloads always reaches the subscriber. It could be lost, depending on which task was seen to stop first.
+
 ## [0.9.1]
 
 ### Fixes
