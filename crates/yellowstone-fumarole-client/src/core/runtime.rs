@@ -10,7 +10,10 @@ use crate::{
 };
 use {
     super::{
-        ports::{ControlPlaneConnector, ControlPlaneStreamError, FumaroleDataplaneConnector},
+        ports::{
+            BoxedProtocolError, ControlPlaneConnector, ControlPlaneStreamError,
+            FumaroleDataplaneConnector,
+        },
         state_machine::{
             FumaroleSM, FumeBankId, FumeBlockUID, FumeDownloadRequest, FumeOffset, FumeShardIdx,
         },
@@ -281,7 +284,8 @@ where
                     break;
                 }
                 Err(TrySendError::Closed(_)) => {
-                    panic!("download task runner closed unexpectedly")
+                    // The runner has stopped: `run` reports why from its join handle.
+                    break;
                 }
             };
 
@@ -432,7 +436,12 @@ where
         }
     }
 
-    async fn rejoin_controle_plane(&mut self) -> Result<(), C::SubscribeError> {
+    /// Opens a new control plane stream and waits for its init message.
+    ///
+    /// The current stream is only replaced once the new one is ready. A server that is still
+    /// restarting can accept the stream and close it before init, so every way of not getting
+    /// an init is an error the caller can retry, never a panic.
+    async fn rejoin_controle_plane(&mut self) -> Result<(), BoxedProtocolError> {
         self.last_history_poll = None;
         let initial_join = JoinControlPlane {
             consumer_group_name: Some(self.persistent_subscriber_name.clone()),
@@ -442,11 +451,9 @@ where
         let initial_response = control_plane_rx
             .next()
             .await
-            .expect("control plane closed before init")
-            .expect("control plane init error");
-        let response = initial_response.response.expect("none");
-        let Response::Init(initial_state) = response else {
-            panic!("unexpected initial response: {response:?}")
+            .ok_or("control plane stream closed before init")??;
+        let Some(Response::Init(initial_state)) = initial_response.response else {
+            return Err(format!("unexpected initial response: {initial_response:?}").into());
         };
         self.control_plane_tx = control_plane_tx;
         self.control_plane_rx = control_plane_rx;
@@ -513,6 +520,20 @@ where
             .await;
     }
 
+    /// Rejoins after the server ended the control plane stream without an error.
+    ///
+    /// Waits `CONTROL_PLANE_REJOIN_BACKOFF` first, so that a server that keeps closing the
+    /// stream gets one join per backoff and not a busy loop.
+    async fn handle_control_plane_closed(&mut self) -> LoopInstruction {
+        tracing::warn!("control plane stream closed by the server, attempting to rejoin...");
+        tokio::time::sleep(CONTROL_PLANE_REJOIN_BACKOFF).await;
+        if self.reconnect_control_plane().await {
+            return LoopInstruction::Continue;
+        }
+        self.report_rejoin_exhausted().await;
+        LoopInstruction::ErrorStop
+    }
+
     async fn handle_control_plane_resp(
         &mut self,
         result: Result<proto::ControlResponse, ControlPlaneStreamError>,
@@ -545,13 +566,14 @@ where
 
     async fn handle_new_subscribe_request(&mut self, subscribe_request: SubscribeRequest) {
         self.subscribe_request = Arc::new(subscribe_request);
-        self.download_task_runner_chans
+        // This only fails once the runner has stopped: `run` reports why from its join handle.
+        let _ = self
+            .download_task_runner_chans
             .cnc_tx
             .send(DownloadTaskRunnerCommand::UpdateSubscribeRequest(
                 Arc::clone(&self.subscribe_request),
             ))
-            .await
-            .expect("failed to send subscribe request");
+            .await;
     }
 
     async fn update_tip(&mut self) {
@@ -658,20 +680,16 @@ where
                     self.handle_new_subscribe_request(subscribe_request).await;
                 }
                 control_response = self.control_plane_rx.next() => {
-                    match control_response {
-                        Some(result) => {
-                            match self.handle_control_plane_resp(result).await {
-                                LoopInstruction::Continue => {
-                                    // continue
-                                }
-                                LoopInstruction::ErrorStop => {
-                                    tracing::debug!("control plane error");
-                                    break;
-                                }
-                            }
+                    let instruction = match control_response {
+                        Some(result) => self.handle_control_plane_resp(result).await,
+                        None => self.handle_control_plane_closed().await,
+                    };
+                    match instruction {
+                        LoopInstruction::Continue => {
+                            // continue
                         }
-                        None => {
-                            tracing::debug!("control plane disconnected");
+                        LoopInstruction::ErrorStop => {
+                            tracing::debug!("control plane error");
                             break;
                         }
                     }
@@ -686,16 +704,10 @@ where
                         }
                     }
                 }
-                maybe = self.download_task_runner_chans.download_result_rx.recv() => {
-                    match maybe {
-                        Some(result) => {
-                            self.handle_download_result(result).await;
-                        },
-                        None => {
-                            tracing::info!("download task runner channel closed");
-                            break;
-                        }
-                    }
+                // The channel closes just before the runner's join handle resolves, so don't stop
+                // here: the join handle below has the error to report.
+                Some(result) = self.download_task_runner_chans.download_result_rx.recv() => {
+                    self.handle_download_result(result).await;
                 }
                 result = &mut self.download_task_runner_jh => {
                     match result {
@@ -3378,5 +3390,332 @@ mod tests {
             Some(UpdateOneof::BlockFooter(_))
         ));
         assert!(completed.block_meta.is_some());
+    }
+
+    type ScriptedControlStream =
+        Pin<Box<dyn Stream<Item = Result<proto::ControlResponse, ControlPlaneStreamError>> + Send>>;
+
+    /// Hands out one scripted control plane stream per join, then refuses to connect.
+    #[derive(Clone, Default)]
+    struct ScriptedControlPlane {
+        streams: Arc<std::sync::Mutex<VecDeque<ScriptedControlStream>>>,
+    }
+
+    impl ScriptedControlPlane {
+        fn new(streams: impl IntoIterator<Item = ScriptedControlStream>) -> Self {
+            Self {
+                streams: Arc::new(std::sync::Mutex::new(streams.into_iter().collect())),
+            }
+        }
+
+        fn remaining_streams(&self) -> usize {
+            self.streams.lock().unwrap().len()
+        }
+    }
+
+    impl ControlPlaneConnector for ScriptedControlPlane {
+        type SubscribeError = tonic::Status;
+        type ControlPlaneSink = futures::sink::Drain<ControlCommand>;
+        type ControlPlaneStream = ScriptedControlStream;
+        type SubscribeFut = std::future::Ready<
+            Result<(Self::ControlPlaneSink, Self::ControlPlaneStream), Self::SubscribeError>,
+        >;
+
+        fn subscribe(&self, _initial_join: JoinControlPlane) -> Self::SubscribeFut {
+            let stream = self.streams.lock().unwrap().pop_front();
+            std::future::ready(
+                stream
+                    .map(|stream| (futures::sink::drain(), stream))
+                    .ok_or_else(|| tonic::Status::unavailable("no more scripted streams")),
+            )
+        }
+    }
+
+    /// A control plane stream that yields `items`, then ends without an error.
+    fn closing_stream(
+        items: Vec<Result<proto::ControlResponse, ControlPlaneStreamError>>,
+    ) -> ScriptedControlStream {
+        Box::pin(futures::stream::iter(items))
+    }
+
+    /// A control plane stream that yields `items`, then stays open.
+    fn open_stream(
+        items: Vec<Result<proto::ControlResponse, ControlPlaneStreamError>>,
+    ) -> ScriptedControlStream {
+        Box::pin(futures::stream::iter(items).chain(futures::stream::pending()))
+    }
+
+    fn control_plane_lost() -> Result<proto::ControlResponse, ControlPlaneStreamError> {
+        Err(ControlPlaneStreamError::Disconnected(Box::new(
+            tonic::Status::unavailable("server is restarting"),
+        )))
+    }
+
+    fn control_plane_init() -> Result<proto::ControlResponse, ControlPlaneStreamError> {
+        Ok(proto::ControlResponse {
+            response: Some(Response::Init(proto::InitialConsumerGroupState {
+                blockchain_id: vec![],
+                last_committed_offsets: HashMap::new(),
+            })),
+        })
+    }
+
+    /// A history page with one dead slot: its status reaches the subscriber without a download.
+    fn dead_slot_history(slot: Slot) -> Result<proto::ControlResponse, ControlPlaneStreamError> {
+        Ok(proto::ControlResponse {
+            response: Some(Response::PollHist(proto::BlockchainHistory {
+                events: vec![proto::BlockchainEvent {
+                    offset: 1,
+                    slot,
+                    dead_error: Some("dead".to_string()),
+                    ..Default::default()
+                }],
+            })),
+        })
+    }
+
+    #[cfg(feature = "prometheus")]
+    fn unconnected_fumarole_client() -> FumaroleClient {
+        let connector = crate::grpc::FumaroleGrpcConnector {
+            config: serde_saphyr::from_str("endpoint: http://127.0.0.1:1").unwrap(),
+            endpoints: vec![tonic::transport::Endpoint::from_static(
+                "http://127.0.0.1:1",
+            )],
+            connect_cnt: Default::default(),
+        };
+        FumaroleClient {
+            inner: connector.connect_lazy(),
+            connector,
+        }
+    }
+
+    /// Runs the runtime on `first_stream`, with `connector` answering every rejoin and a
+    /// download task runner that never stops. See [`run_runtime`].
+    async fn run_control_plane(
+        first_stream: ScriptedControlStream,
+        connector: ScriptedControlPlane,
+        take: usize,
+    ) -> (
+        Result<(), task::JoinError>,
+        Vec<Result<FumaroleRuntimeEvent, FumaroleSubscribeError>>,
+    ) {
+        run_runtime(first_stream, connector, std::future::pending(), take).await
+    }
+
+    /// Runs the runtime until the subscriber got `take` events or the stream ended.
+    ///
+    /// The download task runner fails with the error that `runner_error` resolves to, and drops
+    /// its ends of the channels as the real one does.
+    ///
+    /// Returns how the runtime's task ended, and what the subscriber got.
+    async fn run_runtime(
+        first_stream: ScriptedControlStream,
+        connector: ScriptedControlPlane,
+        runner_error: impl Future<Output = DataplaneStreamError> + Send + 'static,
+        take: usize,
+    ) -> (
+        Result<(), task::JoinError>,
+        Vec<Result<FumaroleRuntimeEvent, FumaroleSubscribeError>>,
+    ) {
+        // Longer than any test, so that only the control plane drives the runtime.
+        const NEVER: Duration = Duration::from_secs(3600);
+        let (outlet, mut outlet_rx) = mpsc::channel(8);
+        let (_subscribe_request_tx, subscribe_request_rx) = mpsc::channel(1);
+        let (download_task_queue_tx, download_task_queue_rx) = mpsc::channel(1);
+        let (cnc_tx, cnc_rx) = mpsc::channel(1);
+        let (download_result_tx, download_result_rx) = mpsc::channel(1);
+        let download_task_runner_jh = tokio::spawn(async move {
+            let _runner_channels = (download_task_queue_rx, cnc_rx, download_result_tx);
+            Err(DownloadBlockError::FailedDownload(runner_error.await))
+        });
+
+        let runtime = FumaroleAsyncRuntime {
+            sm: FumaroleSM::new(0, 100),
+            blockchain_id: vec![],
+            #[cfg(feature = "prometheus")]
+            fumarole_client: unconnected_fumarole_client(),
+            download_task_runner_chans: DownloadTaskRunnerChannels {
+                download_task_queue_tx,
+                cnc_tx,
+                download_result_rx,
+            },
+            subscribe_request_rx,
+            subscribe_request: Arc::new(SubscribeRequest {
+                slots: HashMap::from([("slots".to_string(), Default::default())]),
+                ..Default::default()
+            }),
+            persistent_subscriber_name: "test".to_string(),
+            control_plane_connector: connector,
+            control_plane_tx: futures::sink::drain(),
+            control_plane_rx: first_stream,
+            outlet,
+            commit_interval: NEVER,
+            get_tip_interval: NEVER,
+            last_commit: Instant::now(),
+            last_tip: Instant::now(),
+            last_history_poll: None,
+            gc_interval: DEFAULT_GC_INTERVAL,
+            non_critical_background_jobs: JoinSet::new(),
+            download_task_runner_jh,
+            no_commit: true,
+            stop: false,
+            shared_commit_offset_queue: Default::default(),
+        };
+        let runtime_jh = tokio::spawn(runtime.run());
+
+        let mut received = vec![];
+        while received.len() < take {
+            let Some(event) = outlet_rx.recv().await else {
+                break;
+            };
+            received.push(event);
+        }
+        drop(outlet_rx);
+        (runtime_jh.await, received)
+    }
+
+    fn is_slot_update(
+        event: &Result<FumaroleRuntimeEvent, FumaroleSubscribeError>,
+        slot: Slot,
+    ) -> bool {
+        matches!(
+            event,
+            Ok(FumaroleRuntimeEvent::Data(data)) if data.bank_id.slot == slot
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_plane_rejoin_retries_when_a_stream_ends_before_init() {
+        let connector = ScriptedControlPlane::new([
+            closing_stream(vec![]),
+            closing_stream(vec![control_plane_lost()]),
+            open_stream(vec![control_plane_init(), dead_slot_history(42)]),
+        ]);
+
+        let (exit, received) = run_control_plane(
+            closing_stream(vec![control_plane_lost()]),
+            connector.clone(),
+            1,
+        )
+        .await;
+
+        assert!(exit.is_ok(), "runtime must not panic: {exit:?}");
+        assert_eq!(connector.remaining_streams(), 0);
+        assert!(received.iter().any(|event| is_slot_update(event, 42)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_plane_rejoin_retries_when_the_first_message_is_not_init() {
+        let connector = ScriptedControlPlane::new([
+            open_stream(vec![Ok(proto::ControlResponse { response: None })]),
+            open_stream(vec![dead_slot_history(41)]),
+            open_stream(vec![control_plane_init(), dead_slot_history(42)]),
+        ]);
+
+        let (exit, received) = run_control_plane(
+            closing_stream(vec![control_plane_lost()]),
+            connector.clone(),
+            1,
+        )
+        .await;
+
+        assert!(exit.is_ok(), "runtime must not panic: {exit:?}");
+        assert_eq!(connector.remaining_streams(), 0);
+        assert!(received.iter().any(|event| is_slot_update(event, 42)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_plane_rejoin_reports_an_error_when_init_never_comes() {
+        let connector =
+            ScriptedControlPlane::new((0..3).map(|_| closing_stream(vec![control_plane_lost()])));
+
+        let (exit, received) = run_control_plane(
+            closing_stream(vec![control_plane_lost()]),
+            connector.clone(),
+            usize::MAX,
+        )
+        .await;
+
+        assert!(exit.is_ok(), "runtime must not panic: {exit:?}");
+        assert_eq!(connector.remaining_streams(), 0);
+        assert!(matches!(
+            received.as_slice(),
+            [Err(FumaroleSubscribeError::ControlPlaneRejoinFailed { .. })]
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_plane_rejoins_after_the_server_closes_the_stream() {
+        let connector = ScriptedControlPlane::new([open_stream(vec![
+            control_plane_init(),
+            dead_slot_history(42),
+        ])]);
+        let started_at = tokio::time::Instant::now();
+
+        let (exit, received) = run_control_plane(closing_stream(vec![]), connector, 1).await;
+
+        assert!(exit.is_ok(), "runtime must not panic: {exit:?}");
+        assert!(received.iter().any(|event| is_slot_update(event, 42)));
+        // A server that keeps closing the stream must not be joined in a busy loop.
+        assert!(started_at.elapsed() >= CONTROL_PLANE_REJOIN_BACKOFF);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_plane_reports_an_error_when_the_server_closes_and_stays_away() {
+        let (exit, received) = run_control_plane(
+            closing_stream(vec![]),
+            ScriptedControlPlane::default(),
+            usize::MAX,
+        )
+        .await;
+
+        assert!(exit.is_ok(), "runtime must not panic: {exit:?}");
+        assert!(matches!(
+            received.as_slice(),
+            [Err(FumaroleSubscribeError::ControlPlaneRejoinFailed { .. })]
+        ));
+    }
+    fn data_plane_refused() -> DataplaneStreamError {
+        DataplaneStreamError::from(tonic::Status::unavailable("connection refused"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_plane_error_is_reported_when_the_runner_stops_before_the_next_schedule() {
+        let (exit, received) = run_runtime(
+            open_stream(vec![]),
+            ScriptedControlPlane::default(),
+            std::future::ready(data_plane_refused()),
+            usize::MAX,
+        )
+        .await;
+
+        assert!(exit.is_ok(), "runtime must not panic: {exit:?}");
+        assert!(matches!(
+            received.as_slice(),
+            [Err(FumaroleSubscribeError::DataPlaneStreamError(_))]
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_plane_error_is_reported_when_the_runner_stops_while_the_runtime_waits() {
+        // `select!` picks a random branch when several are ready: repeat to go through them all.
+        for _ in 0..64 {
+            let (exit, received) = run_runtime(
+                open_stream(vec![]),
+                ScriptedControlPlane::default(),
+                async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    data_plane_refused()
+                },
+                usize::MAX,
+            )
+            .await;
+
+            assert!(exit.is_ok(), "runtime must not panic: {exit:?}");
+            assert!(matches!(
+                received.as_slice(),
+                [Err(FumaroleSubscribeError::DataPlaneStreamError(_))]
+            ));
+        }
     }
 }
